@@ -1,0 +1,393 @@
+"""
+Claude Service - Wrapper for Claude API interactions.
+
+Educational Note: This service provides a clean interface to the Claude API.
+It's designed to be used by multiple callers (chat, subagents, tools, etc.)
+with different configurations (prompts, tools, temperature).
+
+Key Design Decisions:
+- Stateless: Each call is independent, caller provides all context
+- Flexible: Accepts variable parameters for different use cases
+- Reusable: Can be called from main chat, subagents, RAG pipeline, etc.
+"""
+import logging
+import os
+from typing import Optional, List, Dict, Any, Callable
+import anthropic
+
+from app.utils.cost_tracking import add_usage as add_cost_usage
+from app.utils.env_headers import load_provider_headers
+
+logger = logging.getLogger(__name__)
+
+
+class ClaudeService:
+    """
+    Service class for Claude API interactions.
+
+    Educational Note: This is a thin wrapper around the Anthropic client.
+    It handles client initialization and provides a consistent interface
+    for making API calls with various configurations.
+    """
+
+    def __init__(self):
+        """Initialize the Claude service."""
+        self._client: Optional[anthropic.Anthropic] = None
+        self._opik_enabled: bool = False
+
+    def has_credentials(self) -> bool:
+        """Return True when Anthropic credentials are available in the environment."""
+        api_key = (os.getenv("ANTHROPIC_API_KEY") or "").strip()
+        auth_token = (os.getenv("ANTHROPIC_AUTH_TOKEN") or "").strip()
+        return bool(api_key or auth_token)
+
+    def _get_client(self) -> anthropic.Anthropic:
+        """
+        Get or create the Anthropic client.
+
+        Educational Note: Lazy initialization to avoid errors if API key
+        is not set at import time.
+
+        Raises:
+            ValueError: If neither ANTHROPIC_API_KEY nor ANTHROPIC_AUTH_TOKEN is set
+        """
+        if self._client is None:
+            api_key = (os.getenv('ANTHROPIC_API_KEY') or '').strip() or None
+            auth_token = (os.getenv('ANTHROPIC_AUTH_TOKEN') or '').strip() or None
+            if not self.has_credentials():
+                logger.error("Anthropic credentials not found in environment")
+                raise ValueError("Neither ANTHROPIC_API_KEY nor ANTHROPIC_AUTH_TOKEN found in environment")
+            base_url = (os.getenv('ANTHROPIC_BASE_URL') or '').strip() or None
+            client_kwargs = {}
+            if auth_token:
+                client_kwargs["auth_token"] = auth_token
+            else:
+                client_kwargs["api_key"] = api_key
+            if base_url:
+                client_kwargs["base_url"] = base_url
+            default_headers = load_provider_headers("ANTHROPIC")
+            if default_headers:
+                client_kwargs["default_headers"] = default_headers
+
+            client = anthropic.Anthropic(**client_kwargs)
+
+            # Wrap with Opik observability if configured
+            # Educational Note: track_anthropic() is a transparent wrapper that
+            # auto-logs every API call (prompt, response, tokens, latency, cost)
+            # to the Opik dashboard. If OPIK_API_KEY is not set, we skip entirely.
+            opik_api_key = os.getenv('OPIK_API_KEY')
+            if opik_api_key:
+                try:
+                    import opik
+                    from opik.integrations.anthropic import track_anthropic
+
+                    opik_url = os.getenv('OPIK_URL_OVERRIDE')
+                    opik_workspace = os.getenv('OPIK_WORKSPACE')
+                    opik_project = os.getenv('OPIK_PROJECT_NAME', 'NoobBook')
+
+                    configure_kwargs = {"api_key": opik_api_key}
+                    if opik_workspace:
+                        configure_kwargs["workspace"] = opik_workspace
+                    if opik_url:
+                        configure_kwargs["url_override"] = opik_url
+
+                    opik.configure(**configure_kwargs)
+                    client = track_anthropic(client, project_name=opik_project)
+                    self._opik_enabled = True
+                    logger.info("Opik observability enabled (project: %s)", opik_project)
+                except ImportError:
+                    logger.warning("OPIK_API_KEY set but 'opik' package not installed. Skipping.")
+                except Exception as e:
+                    logger.warning("Failed to init Opik: %s. Continuing without observability.", e)
+
+            self._client = client
+        return self._client
+
+    def _build_opik_kwargs(
+        self,
+        project_id: Optional[str] = None,
+        user_id: Optional[str] = None,
+        chat_id: Optional[str] = None,
+        tags: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        """Build the kwargs dict for update_current_trace()."""
+        kwargs: Dict[str, Any] = {}
+        metadata = {}
+        if project_id:
+            metadata["project_id"] = project_id
+        if user_id:
+            metadata["user_id"] = user_id
+        if metadata:
+            kwargs["metadata"] = metadata
+        if chat_id:
+            kwargs["thread_id"] = chat_id
+        if tags:
+            kwargs["tags"] = tags
+        return kwargs
+
+    def _run_tracked(self, fn, *, opik_kwargs: Dict[str, Any]):
+        """
+        Run fn() inside an @opik.track() parent trace with metadata.
+
+        Educational Note: track_anthropic() auto-creates a child span for
+        every client.messages.create() call, but that span is finalized before
+        we can attach metadata. @opik.track() creates a parent trace around the
+        call. update_current_trace() injects user_id, project_id, chat_id
+        (as thread_id), and tags into that parent. The child span nests inside.
+
+        Opik uses background batching by default (flush=False), so the trace
+        upload adds <5ms overhead — it never blocks the API response.
+
+        Falls back to a direct call if Opik wrapping fails.
+        """
+        if not self._opik_enabled or not opik_kwargs:
+            return fn()
+
+        try:
+            import opik
+            from opik.opik_context import update_current_trace
+
+            @opik.track(name="noobbook_llm_call")
+            def tracked():
+                update_current_trace(**opik_kwargs)
+                return fn()
+
+            return tracked()
+        except Exception:
+            return fn()
+
+    def send_message(
+        self,
+        messages: List[Dict[str, Any]],
+        system_prompt: Optional[str] = None,
+        model: str = "claude-sonnet-4-6",
+        max_tokens: int = 4096,
+        temperature: float = 0.0,
+        tools: Optional[List[Dict[str, Any]]] = None,
+        tool_choice: Optional[Dict[str, Any]] = None,
+        extra_headers: Optional[Dict[str, str]] = None,
+        project_id: Optional[str] = None,
+        user_id: Optional[str] = None,
+        chat_id: Optional[str] = None,
+        tags: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Send messages to Claude and get a response.
+
+        Educational Note: This is the core method for Claude API interaction.
+        Different callers can customize behavior via parameters:
+        - Main chat: Just messages + system prompt
+        - Subagents: Messages + tools + specific prompts
+        - RAG: Messages with context + retrieval tools
+
+        Args:
+            messages: List of message dicts with 'role' and 'content'
+            system_prompt: Optional system prompt for this conversation
+            model: Claude model to use (default: claude-sonnet-4-6)
+            max_tokens: Maximum tokens in response (default: 4096)
+            temperature: Sampling temperature (default: 0.2)
+            tools: Optional list of tool definitions for tool use
+            tool_choice: Optional tool choice configuration
+            extra_headers: Optional headers for beta features (e.g., {"anthropic-beta": "web-fetch-2025-09-10"})
+            project_id: Optional project ID for cost tracking (if provided, costs are tracked)
+
+        Returns:
+            Dict containing:
+                - content: The response content (text or tool_use blocks)
+                - model: Model used
+                - usage: Token usage stats
+                - stop_reason: Why the response ended
+                - raw_response: Full API response for advanced use cases
+
+        Raises:
+            ValueError: If API key is not configured
+            anthropic.APIError: If API call fails
+        """
+        client = self._get_client()
+        api_params = self._build_api_params(
+            messages=messages,
+            system_prompt=system_prompt,
+            model=model,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            tools=tools,
+            tool_choice=tool_choice,
+            extra_headers=extra_headers,
+        )
+
+        # Make API call (wrapped in Opik parent trace with metadata if enabled)
+        opik_kwargs = self._build_opik_kwargs(project_id=project_id, user_id=user_id, chat_id=chat_id, tags=tags)
+        response = self._run_tracked(
+            lambda: client.messages.create(**api_params),
+            opik_kwargs=opik_kwargs,
+        )
+
+        # Track costs if project_id provided
+        if project_id:
+            add_cost_usage(
+                project_id=project_id,
+                model=response.model,
+                input_tokens=response.usage.input_tokens,
+                output_tokens=response.usage.output_tokens
+            )
+
+        # Return raw response data - all parsing happens in claude_parsing_utils
+        return {
+            "content_blocks": response.content,  # Raw Anthropic content blocks
+            "model": response.model,
+            "usage": {
+                "input_tokens": response.usage.input_tokens,
+                "output_tokens": response.usage.output_tokens,
+            },
+            "stop_reason": response.stop_reason,
+        }
+
+    def stream_message(
+        self,
+        messages: List[Dict[str, Any]],
+        system_prompt: Optional[str] = None,
+        model: str = "claude-sonnet-4-6",
+        max_tokens: int = 4096,
+        temperature: float = 0.0,
+        tools: Optional[List[Dict[str, Any]]] = None,
+        tool_choice: Optional[Dict[str, Any]] = None,
+        extra_headers: Optional[Dict[str, str]] = None,
+        project_id: Optional[str] = None,
+        on_text_delta: Optional[Callable[[str], None]] = None,
+        user_id: Optional[str] = None,
+        chat_id: Optional[str] = None,
+        tags: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Stream a Claude response and forward text deltas through a callback.
+
+        Educational Note: This uses Anthropic's streaming API so callers can
+        surface partial assistant text in real time while still receiving a
+        final response object compatible with send_message().
+        """
+        client = self._get_client()
+        api_params = self._build_api_params(
+            messages=messages,
+            system_prompt=system_prompt,
+            model=model,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            tools=tools,
+            tool_choice=tool_choice,
+            extra_headers=extra_headers,
+        )
+
+        # Wrap streaming in Opik parent trace with metadata
+        def _do_stream():
+            with client.messages.stream(**api_params) as stream:
+                for delta in stream.text_stream:
+                    if on_text_delta:
+                        on_text_delta(delta)
+                return stream.get_final_message()
+
+        opik_kwargs = self._build_opik_kwargs(project_id=project_id, user_id=user_id, chat_id=chat_id, tags=tags)
+        response = self._run_tracked(_do_stream, opik_kwargs=opik_kwargs)
+
+        if project_id:
+            add_cost_usage(
+                project_id=project_id,
+                model=response.model,
+                input_tokens=response.usage.input_tokens,
+                output_tokens=response.usage.output_tokens
+            )
+
+        return {
+            "content_blocks": response.content,
+            "model": response.model,
+            "usage": {
+                "input_tokens": response.usage.input_tokens,
+                "output_tokens": response.usage.output_tokens,
+            },
+            "stop_reason": response.stop_reason,
+        }
+
+    def _build_api_params(
+        self,
+        messages: List[Dict[str, Any]],
+        system_prompt: Optional[str],
+        model: str,
+        max_tokens: int,
+        temperature: float,
+        tools: Optional[List[Dict[str, Any]]],
+        tool_choice: Optional[Dict[str, Any]],
+        extra_headers: Optional[Dict[str, str]],
+    ) -> Dict[str, Any]:
+        """Build the shared Anthropic request payload."""
+        # Build API call parameters
+        api_params = {
+            "model": model,
+            "max_tokens": max_tokens,
+            "messages": messages,
+        }
+
+        # Add optional parameters only if provided
+        if system_prompt:
+            api_params["system"] = system_prompt
+
+        if temperature != 0.2:  # Only set if not default
+            api_params["temperature"] = temperature
+
+        if tools:
+            api_params["tools"] = tools
+
+        if tool_choice:
+            api_params["tool_choice"] = tool_choice
+
+        # Add extra headers for beta features (e.g., web_fetch)
+        if extra_headers:
+            api_params["extra_headers"] = extra_headers
+
+        return api_params
+
+    def count_tokens(
+        self,
+        messages: List[Dict[str, Any]],
+        system_prompt: Optional[str] = None,
+        model: str = "claude-sonnet-4-6",
+        tools: Optional[List[Dict[str, Any]]] = None,
+    ) -> int:
+        """
+        Count input tokens for a given set of messages without making an API call.
+
+        Educational Note: This is useful for determining context size before:
+        - Deciding whether to use RAG vs full context
+        - Estimating costs
+        - Checking if content fits within model limits
+
+        Args:
+            messages: List of message dicts with 'role' and 'content'
+            system_prompt: Optional system prompt to include in count
+            model: Claude model to use for tokenization
+            tools: Optional list of tool definitions (tools also consume tokens)
+
+        Returns:
+            Number of input tokens
+        """
+        client = self._get_client()
+
+        # Build API call parameters
+        api_params = {
+            "model": model,
+            "messages": messages,
+        }
+
+        # Add optional parameters
+        if system_prompt:
+            api_params["system"] = system_prompt
+
+        if tools:
+            api_params["tools"] = tools
+
+        # Call the count_tokens API
+        response = client.messages.count_tokens(**api_params)
+
+        return response.input_tokens
+
+
+# Singleton instance for easy import
+claude_service = ClaudeService()
